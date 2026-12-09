@@ -9,19 +9,37 @@ from code_review_assistant.service import MAX_FILE_BYTES
 from code_review_assistant.telegram_bot import (
     ANALYSIS_TIMEOUT,
     API_UNAVAILABLE,
+    AWAITING_ERROR_CODE_KEY,
+    AWAITING_FILE_KEY,
     BOT_DESCRIPTION,
     DEFAULT_API_URL,
+    ERROR_CODE_HANDLED_UPDATE_KEY,
     INTRO,
+    LAST_REPORT_KEY,
     TOO_LARGE,
     UPLOAD_HINT,
     ReportError,
     analyze_document,
     configure_description,
     create_application,
+    handle_error_code,
+    handle_menu_text,
+    main_menu_keyboard,
     request_report,
+    reset_awaiting_file,
+    show_examples,
     show_help,
+    show_upload_hint,
 )
-from code_review_assistant.telegram_report import prepare_reply
+from code_review_assistant.telegram_report import (
+    EXAMPLES,
+    GRADE_PHRASES,
+    found_example_codes,
+    html_report,
+    markdown_report,
+    pick_grade,
+    prepare_reply,
+)
 
 
 def make_report(*, syntax_valid=True, style_issues=0):
@@ -133,6 +151,51 @@ class TelegramReportTests(unittest.TestCase):
         self.assertIn("<b>Замечания</b>\nЗамечаний нет.", text)
         self.assertIn("Ручная проверка · отметок нет", text)
 
+    def test_grade_categories_cover_all_count_boundaries(self):
+        for count, category in (
+            (0, "none"),
+            (1, "one"),
+            (2, "few"),
+            (3, "few"),
+            (4, "some"),
+            (9, "some"),
+            (10, "many"),
+        ):
+            with self.subTest(count=count):
+                self.assertIn(pick_grade(count), GRADE_PHRASES[category])
+
+    def test_grade_is_added_to_html_and_markdown_reports(self):
+        report = make_report(style_issues=1)
+        grade = "Оценка для теста 🌟"
+        self.assertTrue(html_report(report, grade=grade).endswith(grade))
+        self.assertTrue(
+            markdown_report(report, grade=grade).endswith(
+                f"## Оценка\n\n{grade}\n"
+            )
+        )
+
+    def test_prepare_reply_picks_grade_once_for_long_markdown_report(self):
+        report = make_report(style_issues=70)
+        grade = "Одна оценка для обоих форматов ✨"
+        with patch(
+            "code_review_assistant.telegram_report.pick_grade", return_value=grade
+        ) as choose_grade:
+            _, attachment = prepare_reply(report)
+        choose_grade.assert_called_once_with(len(report["findings"]))
+        self.assertTrue(attachment.endswith(f"## Оценка\n\n{grade}\n"))
+
+    def test_found_example_codes_are_unique_sorted_and_known(self):
+        report = make_report(style_issues=2)
+        report["findings"].append(
+            {
+                **report["findings"][0],
+                "code": "UNKNOWN",
+            }
+        )
+        self.assertEqual(found_example_codes(report), ["N802"])
+        report["findings"] = []
+        self.assertEqual(found_example_codes(report), [])
+
     def test_short_html_report_orders_findings_and_escapes_input(self):
         report = make_report(style_issues=2)
         report["filename"] = "<lab>&.py"
@@ -168,11 +231,12 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json=make_report())
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            text, attachment = await request_report(
+            text, attachment, payload = await request_report(
                 client, DEFAULT_API_URL, "lab.py", b"print(1)\n"
             )
         self.assertIsNone(attachment)
         self.assertIn("Синтаксис корректен", text)
+        self.assertEqual(payload["filename"], "lab.py")
 
     async def test_http_errors(self):
         for status, payload, message in (
@@ -218,25 +282,210 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.document = Mock(
             file_name="lab.py", file_size=5, get_file=AsyncMock(return_value=self.file)
         )
+        self.status_message = Mock(delete=AsyncMock())
         self.message = Mock(
-            document=self.document, reply_text=AsyncMock(), reply_document=AsyncMock()
+            document=self.document,
+            reply_text=AsyncMock(return_value=self.status_message),
+            reply_document=AsyncMock(),
         )
-        self.update = Mock(effective_message=self.message)
+        self.update = Mock(
+            effective_message=self.message,
+            message=self.message,
+            update_id=1,
+        )
 
     def test_application_registers_start_and_document_handlers(self):
         application = create_application("123:test-token")
-        start_handler, document_handler, _ = application.handlers[0]
+        (
+            start_handler,
+            document_handler,
+            menu_handler,
+            code_handler,
+            callback_handler,
+            reset_handler,
+        ) = application.handlers[0]
         self.assertIn("start", start_handler.commands)
         self.assertIs(application.post_init, configure_description)
         self.assertIs(document_handler.callback.func, analyze_document)
+        self.assertIs(menu_handler.callback, handle_menu_text)
+        self.assertIs(callback_handler.callback, show_examples)
+        self.assertIs(code_handler.callback, handle_error_code)
+        self.assertIs(reset_handler.callback, reset_awaiting_file)
+        self.assertIs(application.handlers[1][0].callback, show_upload_hint)
 
     async def test_start_instructions(self):
-        await show_help(self.update, None)
-        self.message.reply_text.assert_awaited_once_with(
-            INTRO, parse_mode=ParseMode.HTML, do_quote=True
+        context = Mock(
+            user_data={
+                AWAITING_FILE_KEY: True,
+                AWAITING_ERROR_CODE_KEY: True,
+                LAST_REPORT_KEY: make_report(),
+            }
         )
-        self.assertIn("<code>.py</code>", INTRO)
-        self.assertIn("100 КиБ", INTRO)
+        await show_help(self.update, context)
+        self.message.reply_text.assert_awaited_once_with(
+            INTRO,
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
+            do_quote=True,
+        )
+        self.assertFalse(context.user_data[AWAITING_FILE_KEY])
+        self.assertFalse(context.user_data[AWAITING_ERROR_CODE_KEY])
+        self.assertNotIn(LAST_REPORT_KEY, context.user_data)
+        self.assertIn("Python 3.12", INTRO)
+        self.assertIn("Ruff", INTRO)
+        self.assertIn("Radon", INTRO)
+
+    async def test_menu_text_replies_and_preserves_keyboard(self):
+        message = Mock(reply_text=AsyncMock())
+        update = Mock(message=message)
+        context = Mock(user_data={})
+        for text, expected, parse_mode in (
+            ("📄 Описание", INTRO, ParseMode.HTML),
+            ("📎 Отправить файл", UPLOAD_HINT, None),
+            (
+                "❓ Пример ошибки",
+                "Пришлите номер ошибки, например N802 или E501.",
+                None,
+            ),
+        ):
+            with self.subTest(text=text):
+                message.text = text
+                await handle_menu_text(update, context)
+                kwargs = message.reply_text.await_args.kwargs
+                self.assertEqual(message.reply_text.await_args.args, (expected,))
+                self.assertEqual(kwargs["reply_markup"], main_menu_keyboard())
+                self.assertEqual(kwargs.get("parse_mode"), parse_mode)
+                self.assertTrue(kwargs["do_quote"])
+                if text == "📄 Описание":
+                    self.assertNotIn(AWAITING_FILE_KEY, context.user_data)
+                elif text == "📎 Отправить файл":
+                    self.assertTrue(context.user_data[AWAITING_FILE_KEY])
+                else:
+                    self.assertTrue(context.user_data[AWAITING_ERROR_CODE_KEY])
+
+    async def test_non_document_message_cancels_file_waiting(self):
+        context = Mock(user_data={})
+        menu_message = Mock(text="📎 Отправить файл", reply_text=AsyncMock())
+        await handle_menu_text(Mock(message=menu_message), context)
+        self.assertTrue(context.user_data[AWAITING_FILE_KEY])
+
+        photo_message = Mock(photo=[object()], reply_text=AsyncMock())
+        photo_update = Mock(effective_message=photo_message, message=photo_message)
+        await reset_awaiting_file(photo_update, context)
+
+        self.assertFalse(context.user_data[AWAITING_FILE_KEY])
+        photo_message.reply_text.assert_awaited_once_with(
+            UPLOAD_HINT,
+            reply_markup=main_menu_keyboard(),
+            do_quote=True,
+        )
+
+        report_request = AsyncMock()
+        with patch(
+            "code_review_assistant.telegram_bot.request_report",
+            report_request,
+        ):
+            context.user_data[AWAITING_FILE_KEY] = False
+            await analyze_document(self.update, context, api_url=DEFAULT_API_URL)
+        self.message.reply_text.assert_awaited_once_with(
+            "Чтобы проверить файл, нажмите «📎 Отправить файл».",
+            reply_markup=main_menu_keyboard(),
+            do_quote=True,
+        )
+        report_request.assert_not_awaited()
+
+    async def test_non_document_message_does_not_prompt_without_file_waiting(self):
+        context = Mock(user_data={})
+        photo_message = Mock(photo=[object()], reply_text=AsyncMock())
+        photo_update = Mock(effective_message=photo_message, message=photo_message)
+
+        await reset_awaiting_file(photo_update, context)
+
+        photo_message.reply_text.assert_not_awaited()
+        self.assertNotIn(AWAITING_FILE_KEY, context.user_data)
+
+    async def test_show_examples_displays_only_codes_found_in_report(self):
+        query = Mock(
+            answer=AsyncMock(),
+            message=Mock(reply_text=AsyncMock()),
+        )
+        update = Mock(callback_query=query)
+        context = Mock(user_data={LAST_REPORT_KEY: make_report(style_issues=2)})
+
+        await show_examples(update, context)
+
+        query.answer.assert_awaited_once()
+        query.message.reply_text.assert_awaited_once()
+        text = query.message.reply_text.await_args.args[0]
+        self.assertEqual(text.count("🔹 <b>N802</b>"), 1)
+        self.assertIn(EXAMPLES["N802"]["title"], text)
+        self.assertNotIn("E401", text)
+        self.assertEqual(
+            query.message.reply_text.await_args.kwargs["parse_mode"], ParseMode.HTML
+        )
+
+    async def test_show_examples_splits_between_blocks(self):
+        examples = {
+            code: {
+                "title": code,
+                "meaning": "Описание " * 300,
+                "example": "Пример",
+            }
+            for code in ("TEST_A", "TEST_B")
+        }
+        query = Mock(
+            answer=AsyncMock(),
+            message=Mock(reply_text=AsyncMock()),
+        )
+        update = Mock(callback_query=query)
+        context = Mock(
+            user_data={
+                LAST_REPORT_KEY: {
+                    "findings": [{"code": "TEST_A"}, {"code": "TEST_B"}]
+                }
+            }
+        )
+
+        with patch.dict(EXAMPLES, examples):
+            await show_examples(update, context)
+
+        sent = [
+            call.args[0] for call in query.message.reply_text.await_args_list
+        ]
+        self.assertEqual(len(sent), 2)
+        self.assertIn("TEST_A", sent[0])
+        self.assertNotIn("TEST_B", sent[0])
+        self.assertIn("TEST_B", sent[1])
+        self.assertTrue(all(len(text.encode("utf-16-le")) // 2 <= 4000 for text in sent))
+
+    async def test_handle_error_code_known_and_unknown(self):
+        for code, expected_known in ((" n802 ", True), ("unknown", False)):
+            with self.subTest(code=code):
+                message = Mock(text=code, reply_text=AsyncMock())
+                update = Mock(message=message, update_id=42)
+                context = Mock(user_data={AWAITING_ERROR_CODE_KEY: True})
+
+                await handle_error_code(update, context)
+
+                self.assertFalse(context.user_data[AWAITING_ERROR_CODE_KEY])
+                self.assertEqual(
+                    context.user_data[ERROR_CODE_HANDLED_UPDATE_KEY], 42
+                )
+                kwargs = message.reply_text.await_args.kwargs
+                self.assertEqual(kwargs["reply_markup"], main_menu_keyboard())
+                self.assertTrue(kwargs["do_quote"])
+                if expected_known:
+                    self.assertEqual(kwargs["parse_mode"], ParseMode.HTML)
+                    self.assertIn(EXAMPLES["N802"]["title"], message.reply_text.await_args.args[0])
+                else:
+                    self.assertNotIn("parse_mode", kwargs)
+                    self.assertIn(", ".join(sorted(EXAMPLES)), message.reply_text.await_args.args[0])
+
+    async def test_handle_error_code_does_nothing_without_pending_request(self):
+        message = Mock(text="N802", reply_text=AsyncMock())
+        context = Mock(user_data={AWAITING_ERROR_CODE_KEY: False})
+        await handle_error_code(Mock(message=message, update_id=43), context)
+        message.reply_text.assert_not_awaited()
 
     async def test_startup_configures_description(self):
         api = Mock(set_my_description=AsyncMock())
@@ -255,21 +504,41 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             ("large.py", MAX_FILE_BYTES + 1, TOO_LARGE),
         ):
             with self.subTest(name=name):
+                context = Mock(user_data={AWAITING_FILE_KEY: True})
                 self.document.file_name, self.document.file_size = name, size
-                await analyze_document(self.update, None, api_url=DEFAULT_API_URL)
+                await analyze_document(
+                    self.update, context, api_url=DEFAULT_API_URL
+                )
                 self.message.reply_text.assert_awaited_with(expected, do_quote=True)
+                self.assertFalse(context.user_data[AWAITING_FILE_KEY])
+        self.document.get_file.assert_not_awaited()
+
+    async def test_rejects_document_without_upload_request(self):
+        context = Mock(user_data={AWAITING_FILE_KEY: False})
+        await analyze_document(self.update, context, api_url=DEFAULT_API_URL)
+        self.message.reply_text.assert_awaited_once_with(
+            "Чтобы проверить файл, нажмите «📎 Отправить файл».",
+            reply_markup=main_menu_keyboard(),
+            do_quote=True,
+        )
         self.document.get_file.assert_not_awaited()
 
     async def test_rejects_oversized_content_when_metadata_missing(self):
         self.document.file_size = None
         self.file.download_as_bytearray.return_value = bytearray(MAX_FILE_BYTES + 1)
-        await analyze_document(self.update, None, api_url=DEFAULT_API_URL)
+        context = Mock(user_data={AWAITING_FILE_KEY: True})
+        await analyze_document(self.update, context, api_url=DEFAULT_API_URL)
         self.message.reply_text.assert_awaited_once_with(TOO_LARGE, do_quote=True)
+        self.assertFalse(context.user_data[AWAITING_FILE_KEY])
 
     async def test_telegram_download_error(self):
         self.document.get_file.side_effect = NetworkError("mock download failure")
         with self.assertLogs("code_review_assistant.telegram_bot", level="WARNING"):
-            await analyze_document(self.update, None, api_url=DEFAULT_API_URL)
+            await analyze_document(
+                self.update,
+                Mock(user_data={AWAITING_FILE_KEY: True}),
+                api_url=DEFAULT_API_URL,
+            )
         self.assertIn(
             "Не удалось скачать файл", self.message.reply_text.call_args.args[0]
         )
@@ -278,28 +547,115 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "code_review_assistant.telegram_bot.request_report", new_callable=AsyncMock
         ) as http:
-            http.return_value = ("короткий отчёт", None)
-            await analyze_document(self.update, None, api_url=DEFAULT_API_URL)
-            self.message.reply_text.assert_awaited_once_with(
-                "короткий отчёт", parse_mode=ParseMode.HTML, do_quote=True
+            report = make_report(style_issues=1)
+            http.return_value = ("короткий отчёт", None, report)
+            context = Mock(
+                user_data={
+                    AWAITING_FILE_KEY: True,
+                    AWAITING_ERROR_CODE_KEY: False,
+                }
             )
+            await analyze_document(
+                self.update,
+                context,
+                api_url=DEFAULT_API_URL,
+            )
+            self.assertEqual(
+                self.message.reply_text.await_args_list[0].args[0],
+                "⏳ Анализирую файл…",
+            )
+            self.status_message.delete.assert_awaited_once()
+            self.message.reply_text.assert_awaited_with(
+                "короткий отчёт",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self.message.reply_text.await_args.kwargs["reply_markup"],
+                do_quote=True,
+            )
+            markup = self.message.reply_text.await_args.kwargs["reply_markup"]
+            self.assertEqual(markup.inline_keyboard[0][0].text, "📚 Показать примеры")
+            self.assertEqual(markup.inline_keyboard[0][0].callback_data, "examples")
+            self.assertEqual(context.user_data[LAST_REPORT_KEY], report)
             self.assertEqual(
                 http.call_args.args[1:], (DEFAULT_API_URL, "lab.py", b"pass\n")
             )
 
-            http.return_value = ("резюме", "# Полный отчёт")
-            await analyze_document(self.update, None, api_url=DEFAULT_API_URL)
+            http.return_value = ("резюме", "# Полный отчёт", report)
+            await analyze_document(
+                self.update,
+                Mock(user_data={AWAITING_FILE_KEY: True}),
+                api_url=DEFAULT_API_URL,
+            )
             attachment = self.message.reply_document.call_args.kwargs
             self.assertEqual(attachment["filename"], "report.md")
             self.assertEqual(attachment["caption"], "резюме")
             self.assertTrue(attachment["do_quote"])
             self.assertEqual(attachment["parse_mode"], ParseMode.HTML)
+            self.assertEqual(
+                attachment["reply_markup"].inline_keyboard[0][0].callback_data,
+                "examples",
+            )
             self.assertEqual(attachment["document"].read().decode(), "# Полный отчёт")
+
+    async def test_report_without_examples_has_no_inline_keyboard(self):
+        with patch(
+            "code_review_assistant.telegram_bot.request_report",
+            new_callable=AsyncMock,
+            return_value=("короткий отчёт", None, make_report()),
+        ):
+            await analyze_document(
+                self.update,
+                Mock(user_data={AWAITING_FILE_KEY: True}),
+                api_url=DEFAULT_API_URL,
+            )
+        self.message.reply_text.assert_awaited_with(
+            "короткий отчёт",
+            parse_mode=ParseMode.HTML,
+            reply_markup=None,
+            do_quote=True,
+        )
+
+    async def test_status_delete_failure_does_not_fail_report(self):
+        self.status_message.delete.side_effect = NetworkError("delete failed")
+        with patch(
+            "code_review_assistant.telegram_bot.request_report",
+            new_callable=AsyncMock,
+            return_value=("чистый отчёт", None, make_report()),
+        ), self.assertLogs("code_review_assistant.telegram_bot", level="WARNING"):
+            await analyze_document(
+                self.update,
+                Mock(user_data={AWAITING_FILE_KEY: True}),
+                api_url=DEFAULT_API_URL,
+            )
+        self.status_message.delete.assert_awaited_once()
+        self.message.reply_text.assert_awaited_with(
+            "чистый отчёт",
+            parse_mode=ParseMode.HTML,
+            reply_markup=None,
+            do_quote=True,
+        )
+
+    async def test_status_is_deleted_when_analysis_raises_unexpected_error(self):
+        with patch(
+            "code_review_assistant.telegram_bot.request_report",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("analysis failed"),
+        ), self.assertRaisesRegex(RuntimeError, "analysis failed"):
+            await analyze_document(
+                self.update,
+                Mock(user_data={AWAITING_FILE_KEY: True}),
+                api_url=DEFAULT_API_URL,
+            )
+        self.status_message.delete.assert_awaited_once()
 
     async def test_error_from_api_is_replied_in_chat(self):
         with patch(
             "code_review_assistant.telegram_bot.request_report",
             side_effect=ReportError(API_UNAVAILABLE),
         ):
-            await analyze_document(self.update, None, api_url=DEFAULT_API_URL)
-        self.message.reply_text.assert_awaited_once_with(API_UNAVAILABLE, do_quote=True)
+            await analyze_document(
+                self.update,
+                Mock(user_data={AWAITING_FILE_KEY: True}),
+                api_url=DEFAULT_API_URL,
+            )
+        self.message.reply_text.assert_awaited_with(API_UNAVAILABLE, do_quote=True)
+        self.status_message.delete.assert_awaited_once()

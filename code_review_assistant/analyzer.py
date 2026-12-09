@@ -6,6 +6,9 @@ import sys
 import tokenize
 import warnings
 from dataclasses import dataclass
+import logging
+
+logger = logging.getLogger(__name__)
 
 from radon.complexity import cc_visit_ast
 from radon.metrics import mi_visit
@@ -147,7 +150,26 @@ def style_findings(source: str) -> list[Finding]:
     if result.returncode not in (0, 1):
         raise RuntimeError(f"Ruff returned exit code {result.returncode}")
     findings = []
-    for diagnostic in json.loads(result.stdout):
+    raw = result.stdout
+    if not raw or not raw.strip():
+        logger.warning(
+            "Ruff produced empty stdout; returncode=%s; stderr=%r",
+            result.returncode,
+            (result.stderr or "")[:500],
+        )
+        return []
+
+    try:
+        diagnostics = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning(
+            "Ruff output is not JSON; returncode=%s; first 500 chars: %r",
+            result.returncode,
+            raw[:500],
+        )
+        return []
+
+    for diagnostic in diagnostics:
         code = diagnostic["code"]
         if code not in STYLE_RULES:
             raise RuntimeError(
