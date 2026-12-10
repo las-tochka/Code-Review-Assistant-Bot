@@ -5,6 +5,13 @@ from html import escape, unescape
 TELEGRAM_TEXT_LIMIT = 4096
 HTML_TAGS = re.compile(r"</?(?:b|code|i)>")
 MARKDOWN_SPECIAL = re.compile(r"([\\`*_[\]~|])")
+AI_SECTION_TITLE = "Оценка AI-авторства"
+AI_STATUS_REASONS = {
+    "model_unavailable": "модель временно недоступна",
+    "insufficient_code": "слишком мало кода",
+    "syntax_error": "в файле есть синтаксическая ошибка",
+    "unsupported_language": "язык файла не поддерживается моделью",
+}
 GRADE_PHRASES = {
     "one": [
         "Ты почти у цели! 🌟",
@@ -134,7 +141,7 @@ def found_example_codes(report) -> list[str]:
         {
             finding["code"]
             for finding in report["findings"]
-            if finding["code"] in EXAMPLES
+            if isinstance(finding["code"], str) and finding["code"] in EXAMPLES
         }
     )
 
@@ -174,6 +181,26 @@ def maintainability_text(report):
     return "недоступен" if index is None else f"{index:g} из 100"
 
 
+def ai_analysis_lines(report):
+    analysis = report.get("ai_analysis")
+    if not isinstance(analysis, dict):
+        return []
+    status = analysis.get("status")
+    probability = analysis.get("ai_probability")
+    ratio = analysis.get("estimated_ai_ratio")
+    if status == "available" and all(
+        type(value) in (int, float) and 0 <= value <= 1
+        for value in (probability, ratio)
+    ):
+        return [
+            f"Вероятность присутствия AI-кода — {probability:.0%}",
+            f"Предполагаемая доля AI-кода — {ratio:.0%}",
+            "Это статистическая оценка. Авторство требует отдельной проверки.",
+        ]
+    reason = AI_STATUS_REASONS.get(status) if isinstance(status, str) else None
+    return [f"Оценка недоступна · {reason}" if reason else "Оценка недоступна."]
+
+
 def html_overview(report, *, compact=False):
     filename = single_line(report["filename"])
     if compact and len(filename) > 120:
@@ -190,6 +217,9 @@ def html_report(report, *, grade=None):
     if grade is None:
         grade = pick_grade(len(report["findings"]))
     lines = html_overview(report)
+    analysis_lines = ai_analysis_lines(report)
+    if analysis_lines:
+        lines.extend(("", f"<b>{AI_SECTION_TITLE}</b>", *analysis_lines))
     lines.extend(("", "<b>Замечания</b>"))
     findings = sorted_findings(report)
     if not findings:
@@ -198,7 +228,7 @@ def html_report(report, *, grade=None):
         if index:
             lines.append("")
         lines.append(
-            f"{location_text(finding)}<code>{html_text(finding['code'])}</code>"
+            f"{html_text(location_text(finding))}<code>{html_text(finding['code'])}</code>"
             f" — {html_text(finding['description'])}"
         )
         if finding["detail"]:
@@ -218,10 +248,10 @@ def html_report(report, *, grade=None):
                 lines.append("")
             lines.extend(
                 (
-                    f"<code>{html_text(function['name'])}</code> · строка {function['line']}",
-                    f"• Цикломатическая сложность — {function['complexity']}",
-                    f"• Длина — {function['length']} стр.",
-                    f"• Вложенность — {function['nesting']}",
+                    f"<code>{html_text(function['name'])}</code> · строка {html_text(function['line'])}",
+                    f"• Цикломатическая сложность — {html_text(function['complexity'])}",
+                    f"• Длина — {html_text(function['length'])} стр.",
+                    f"• Вложенность — {html_text(function['nesting'])}",
                 )
             )
     lines.extend(("", "<b>Оценка</b>", grade))
@@ -240,16 +270,18 @@ def markdown_report(report, *, grade=None):
         f"- {syntax_status(report)}",
         f"- {review_status(report)}",
         f"- **Индекс поддерживаемости:** {maintainability_text(report)}",
-        "",
-        "## Замечания",
-        "",
     ]
+    analysis_lines = ai_analysis_lines(report)
+    if analysis_lines:
+        lines.extend(("", f"## {AI_SECTION_TITLE}", ""))
+        lines.extend(f"- {line}" for line in analysis_lines)
+    lines.extend(("", "## Замечания", ""))
     findings = sorted_findings(report)
     if not findings:
         lines.append("Замечаний нет.")
     for finding in findings:
         lines.append(
-            f"- {location_text(finding)}{markdown_text(finding['code'])}"
+            f"- {markdown_text(location_text(finding))}{markdown_text(finding['code'])}"
             f" — {markdown_text(finding['description'])}"
         )
         if finding["detail"]:
@@ -273,8 +305,9 @@ def markdown_report(report, *, grade=None):
         )
         for function in functions:
             lines.append(
-                f"| {markdown_text(function['name'])} | {function['line']}"
-                f" | {function['complexity']} | {function['length']} | {function['nesting']} |"
+                f"| {markdown_text(function['name'])} | {markdown_text(function['line'])}"
+                f" | {markdown_text(function['complexity'])} | {markdown_text(function['length'])}"
+                f" | {markdown_text(function['nesting'])} |"
             )
     lines.extend(("", "## Оценка", "", grade))
     return "\n".join(lines) + "\n"

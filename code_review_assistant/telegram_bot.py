@@ -22,23 +22,16 @@ from telegram.ext import (
     filters,
 )
 
-from .service import MAX_FILE_BYTES
+from .report_api import API_UNAVAILABLE, ReportError, fetch_report, parse_api_url
 from .telegram_report import EXAMPLES, found_example_codes, html_text, prepare_reply
 
-DEFAULT_API_URL = "http://127.0.0.1:8000"
-REPORTS_PATH = "/api/v1/reports"
+MAX_FILE_BYTES = 20 * 1024 * 1024
 AWAITING_FILE_KEY = "awaiting_file"
 AWAITING_ERROR_CODE_KEY = "awaiting_error_code"
 LAST_REPORT_KEY = "last_report"
 ERROR_CODE_HANDLED_UPDATE_KEY = "_error_code_handled_update_id"
-UPLOAD_HINT = f"Отправьте один файл .py как документ. Максимальный размер — {MAX_FILE_BYTES // 1024} КиБ."
-TOO_LARGE = f"Файл превышает лимит {MAX_FILE_BYTES // 1024} КиБ. Отправьте файл меньшего размера."
-API_UNAVAILABLE = (
-    "Сервис анализа временно недоступен. Попробуйте отправить файл ещё раз."
-)
-ANALYSIS_TIMEOUT = (
-    "Анализ занял слишком много времени. Попробуйте отправить файл ещё раз."
-)
+UPLOAD_HINT = f"Отправьте один файл .py как документ. Максимальный размер — {MAX_FILE_BYTES // (1024 * 1024)} МиБ."
+TOO_LARGE = f"Файл превышает лимит {MAX_FILE_BYTES // (1024 * 1024)} МиБ. Отправьте файл меньшего размера."
 LOGGER = logging.getLogger(__name__)
 BOT_DESCRIPTION = (
     "Помощник преподавателя для предварительной проверки лабораторных по Python. "
@@ -46,13 +39,11 @@ BOT_DESCRIPTION = (
     + UPLOAD_HINT
 )
 INTRO = (
-    "Статическая проверка .py без запуска кода.\n\n"
-    "Синтаксис Python 3.12 через AST и compile. "
-    "Ruff: 8 правил оформления (E401, E402, E501, N801–N806, W191). "
-    "Radon: цикломатическая сложность каждой функции "
-    "и индекс поддерживаемости файла.\n\n"
-    "В отчёте — позиции ошибок и замечаний, длина и максимальная вложенность функций."
+    "Отправьте файл .py на статическую проверку.\n\n"
+    "Отчёт показывает результат проверки синтаксиса, замечания по оформлению "
+    "и метрики функций. Если доступна оценка AI-авторства, она появится в отчёте."
 )
+
 
 def main_menu_keyboard():
     return ReplyKeyboardMarkup(
@@ -67,41 +58,14 @@ def main_menu_keyboard():
     )
 
 
-class ReportError(Exception):
-    """An analysis request failed with a message suitable for chat."""
-
-
 async def request_report(client, api_url, filename, content):
+    payload = await fetch_report(client, api_url, filename, content)
     try:
-        response = await client.post(
-            f"{api_url.rstrip('/')}{REPORTS_PATH}",
-            files={"file": (filename, content, "text/x-python")},
-        )
-    except httpx.TimeoutException as error:
-        raise ReportError(ANALYSIS_TIMEOUT) from error
-    except (httpx.RequestError, httpx.InvalidURL) as error:
-        raise ReportError(API_UNAVAILABLE) from error
-
-    if response.status_code == 413:
-        raise ReportError(TOO_LARGE)
-    if response.status_code == 503:
-        raise ReportError(ANALYSIS_TIMEOUT)
-    if response.status_code not in (200, 400):
-        raise ReportError(API_UNAVAILABLE)
-    try:
-        payload = response.json()
-        if response.status_code == 400:
-            message = payload["error"]["message"]
-            raise ReportError(
-                message
-                if isinstance(message, str) and len(message) <= 1000
-                else UPLOAD_HINT
-            )
         text, markdown = prepare_reply(payload)
-        return text, markdown, payload
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
-        LOGGER.warning("Unexpected report response from API")
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+        LOGGER.warning("Report API response does not match the report format")
         raise ReportError(API_UNAVAILABLE) from error
+    return text, markdown, payload
 
 
 async def configure_description(application: Application):
@@ -284,7 +248,7 @@ async def analyze_document(
     try:
         try:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(10.0, connect=3.0), trust_env=False
+                timeout=httpx.Timeout(15.0, connect=3.0), trust_env=False
             ) as client:
                 text, markdown, report = await request_report(
                     client, api_url, filename, bytes(content)
@@ -330,7 +294,7 @@ async def log_bot_error(update, context: ContextTypes.DEFAULT_TYPE):
     LOGGER.error("Telegram handler failed (%s)", type(context.error).__name__)
 
 
-def create_application(token, api_url=DEFAULT_API_URL):
+def create_application(token, api_url):
     application = (
         Application.builder().token(token).post_init(configure_description).build()
     )
@@ -390,10 +354,10 @@ def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("Задайте TELEGRAM_BOT_TOKEN перед запуском бота.")
-    api_url = (
-        os.environ.get("CODE_REVIEW_API_URL", DEFAULT_API_URL).strip()
-        or DEFAULT_API_URL
-    )
+    try:
+        api_url = parse_api_url(os.environ.get("CODE_REVIEW_API_URL", ""))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     logging.basicConfig(level=logging.WARNING)
     try:
         create_application(token, api_url).run_polling()

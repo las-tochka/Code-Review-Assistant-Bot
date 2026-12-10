@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -5,25 +6,31 @@ import httpx
 from telegram.constants import ParseMode
 from telegram.error import NetworkError
 
-from code_review_assistant.service import MAX_FILE_BYTES
-from code_review_assistant.telegram_bot import (
+from code_review_assistant.report_api import (
+    ANALYSIS_REJECTED,
     ANALYSIS_TIMEOUT,
     API_UNAVAILABLE,
+    INVALID_SOURCE,
+    REPORT_TOO_LARGE,
+    ReportError,
+    parse_api_url,
+)
+from code_review_assistant.telegram_bot import (
     AWAITING_ERROR_CODE_KEY,
     AWAITING_FILE_KEY,
     BOT_DESCRIPTION,
-    DEFAULT_API_URL,
     ERROR_CODE_HANDLED_UPDATE_KEY,
     INTRO,
     LAST_REPORT_KEY,
+    MAX_FILE_BYTES,
     TOO_LARGE,
     UPLOAD_HINT,
-    ReportError,
     analyze_document,
     configure_description,
     create_application,
     handle_error_code,
     handle_menu_text,
+    main,
     main_menu_keyboard,
     request_report,
     reset_awaiting_file,
@@ -40,6 +47,9 @@ from code_review_assistant.telegram_report import (
     pick_grade,
     prepare_reply,
 )
+
+
+TEST_API_URL = httpx.URL("https://analysis.example.com:9443/custom/report/?workspace=course")
 
 
 def make_report(*, syntax_valid=True, style_issues=0):
@@ -81,6 +91,28 @@ def make_report(*, syntax_valid=True, style_issues=0):
 
 
 class TelegramReportTests(unittest.TestCase):
+    def test_ai_analysis_in_chat_and_markdown(self):
+        report = make_report()
+        self.assertNotIn("Оценка AI-авторства", html_report(report))
+        report["ai_analysis"] = {
+            "status": "available",
+            "ai_probability": 0.8,
+            "conditional_ai_ratio": 0.25,
+            "estimated_ai_ratio": 0.2,
+            "model_version": "1.0.0",
+        }
+        for formatted in (html_report(report), markdown_report(report)):
+            self.assertIn("Вероятность присутствия AI-кода — 80%", formatted)
+            self.assertIn("Предполагаемая доля AI-кода — 20%", formatted)
+            self.assertNotIn("25%", formatted)
+
+    def test_unavailable_ai_analysis_keeps_static_report(self):
+        report = make_report()
+        report["ai_analysis"] = {"status": "insufficient_code"}
+        text, _ = prepare_reply(report)
+        self.assertIn("Синтаксис корректен", text)
+        self.assertIn("Оценка недоступна · слишком мало кода", text)
+
     def test_short_report_with_metrics_and_style_advice(self):
         text, attachment = prepare_reply(make_report(style_issues=1))
         self.assertIsNone(attachment)
@@ -223,31 +255,72 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_request_and_report(self):
         async def handler(request):
             self.assertEqual(request.method, "POST")
-            self.assertEqual(str(request.url), DEFAULT_API_URL + "/api/v1/reports")
-            self.assertIn("multipart/form-data", request.headers["content-type"])
-            body = await request.aread()
-            self.assertIn(b'name="file"; filename="lab.py"', body)
-            self.assertIn(b"print(1)", body)
+            self.assertEqual(request.url, TEST_API_URL)
+            self.assertEqual(request.headers["content-type"], "application/json")
+            self.assertEqual(
+                json.loads(await request.aread()),
+                {"filename": "lab.py", "language": "python", "source": "print(1)\n"},
+            )
             return httpx.Response(200, json=make_report())
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             text, attachment, payload = await request_report(
-                client, DEFAULT_API_URL, "lab.py", b"print(1)\n"
+                client, TEST_API_URL, "lab.py", b"print(1)\n"
             )
         self.assertIsNone(attachment)
         self.assertIn("Синтаксис корректен", text)
         self.assertEqual(payload["filename"], "lab.py")
 
+    async def test_decodes_python_source_using_declared_encoding(self):
+        async def handler(request):
+            self.assertEqual(request.url, TEST_API_URL)
+            self.assertEqual(
+                json.loads(await request.aread())["source"], "# coding: latin-1\n# café\n"
+            )
+            return httpx.Response(200, json=make_report())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await request_report(
+                client,
+                TEST_API_URL,
+                "lab.py",
+                "# coding: latin-1\r\n# café\r\n".encode("latin-1"),
+            )
+
+    async def test_bad_source_is_rejected_before_http(self):
+        client = Mock(post=AsyncMock())
+        with self.assertRaisesRegex(ReportError, INVALID_SOURCE):
+            await request_report(client, TEST_API_URL, "lab.py", b"\xff")
+        client.post.assert_not_awaited()
+
+    async def test_empty_source_is_sent_to_the_service(self):
+        async def handler(request):
+            self.assertEqual(json.loads(await request.aread())["source"], "")
+            return httpx.Response(200, json=make_report())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await request_report(client, TEST_API_URL, "lab.py", b"")
+
+    async def test_malformed_success_response_is_handled(self):
+        for response in (
+            httpx.Response(200, content=b"not json"),
+            httpx.Response(200, json=[]),
+            httpx.Response(200, json={"filename": "lab.py"}),
+        ):
+            with self.subTest(response=response.text):
+                client = Mock(post=AsyncMock(return_value=response))
+                with self.assertLogs("code_review_assistant", level="WARNING"):
+                    with self.assertRaisesRegex(ReportError, API_UNAVAILABLE):
+                        await request_report(client, TEST_API_URL, "lab.py", b"pass\n")
+
     async def test_http_errors(self):
         for status, payload, message in (
-            (
-                400,
-                {"error": {"message": "Проверьте кодировку."}},
-                "Проверьте кодировку.",
-            ),
-            (413, None, TOO_LARGE),
+            (400, {"detail": "internal validation detail"}, ANALYSIS_REJECTED),
+            (408, None, ANALYSIS_TIMEOUT),
+            (413, None, REPORT_TOO_LARGE),
+            (422, None, ANALYSIS_REJECTED),
             (500, None, API_UNAVAILABLE),
-            (503, None, ANALYSIS_TIMEOUT),
+            (504, None, ANALYSIS_TIMEOUT),
         ):
             with self.subTest(status=status):
                 transport = httpx.MockTransport(
@@ -258,7 +331,7 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(transport=transport) as client:
                     with self.assertRaises(ReportError) as error:
                         await request_report(
-                            client, DEFAULT_API_URL, "lab.py", b"pass\n"
+                            client, TEST_API_URL, "lab.py", b"pass\n"
                         )
                 self.assertEqual(str(error.exception), message)
 
@@ -270,8 +343,35 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failure=type(failure).__name__):
                 client = Mock(post=AsyncMock(side_effect=failure))
                 with self.assertRaises(ReportError) as error:
-                    await request_report(client, DEFAULT_API_URL, "lab.py", b"pass\n")
+                    await request_report(client, TEST_API_URL, "lab.py", b"pass\n")
                 self.assertEqual(str(error.exception), message)
+
+
+class TelegramConfigurationTests(unittest.TestCase):
+    def test_api_url_requires_absolute_http_url(self):
+        for value in ("", "/reports", "ftp://example.com/check", "https://[broken"):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError, "CODE_REVIEW_API_URL"
+            ):
+                parse_api_url(value)
+
+    def test_application_does_not_start_without_api_url(self):
+        with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "123:test-token"}, clear=True):
+            with patch("code_review_assistant.telegram_bot.create_application") as create:
+                with self.assertRaisesRegex(SystemExit, "CODE_REVIEW_API_URL"):
+                    main()
+        create.assert_not_called()
+
+    def test_application_uses_configured_api_url(self):
+        environment = {
+            "TELEGRAM_BOT_TOKEN": "123:test-token",
+            "CODE_REVIEW_API_URL": str(TEST_API_URL),
+        }
+        with patch.dict("os.environ", environment, clear=True):
+            with patch("code_review_assistant.telegram_bot.create_application") as create:
+                main()
+        create.assert_called_once_with("123:test-token", TEST_API_URL)
+        create.return_value.run_polling.assert_called_once()
 
 
 class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
@@ -295,7 +395,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_application_registers_start_and_document_handlers(self):
-        application = create_application("123:test-token")
+        application = create_application("123:test-token", TEST_API_URL)
         (
             start_handler,
             document_handler,
@@ -331,9 +431,9 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(context.user_data[AWAITING_FILE_KEY])
         self.assertFalse(context.user_data[AWAITING_ERROR_CODE_KEY])
         self.assertNotIn(LAST_REPORT_KEY, context.user_data)
-        self.assertIn("Python 3.12", INTRO)
-        self.assertIn("Ruff", INTRO)
-        self.assertIn("Radon", INTRO)
+        self.assertIn("файл .py", INTRO)
+        self.assertIn("синтаксиса", INTRO)
+        self.assertIn("метрики функций", INTRO)
 
     async def test_menu_text_replies_and_preserves_keyboard(self):
         message = Mock(reply_text=AsyncMock())
@@ -386,7 +486,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             report_request,
         ):
             context.user_data[AWAITING_FILE_KEY] = False
-            await analyze_document(self.update, context, api_url=DEFAULT_API_URL)
+            await analyze_document(self.update, context, api_url=TEST_API_URL)
         self.message.reply_text.assert_awaited_once_with(
             "Чтобы проверить файл, нажмите «📎 Отправить файл».",
             reply_markup=main_menu_keyboard(),
@@ -507,7 +607,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
                 context = Mock(user_data={AWAITING_FILE_KEY: True})
                 self.document.file_name, self.document.file_size = name, size
                 await analyze_document(
-                    self.update, context, api_url=DEFAULT_API_URL
+                    self.update, context, api_url=TEST_API_URL
                 )
                 self.message.reply_text.assert_awaited_with(expected, do_quote=True)
                 self.assertFalse(context.user_data[AWAITING_FILE_KEY])
@@ -515,7 +615,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_document_without_upload_request(self):
         context = Mock(user_data={AWAITING_FILE_KEY: False})
-        await analyze_document(self.update, context, api_url=DEFAULT_API_URL)
+        await analyze_document(self.update, context, api_url=TEST_API_URL)
         self.message.reply_text.assert_awaited_once_with(
             "Чтобы проверить файл, нажмите «📎 Отправить файл».",
             reply_markup=main_menu_keyboard(),
@@ -527,7 +627,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.document.file_size = None
         self.file.download_as_bytearray.return_value = bytearray(MAX_FILE_BYTES + 1)
         context = Mock(user_data={AWAITING_FILE_KEY: True})
-        await analyze_document(self.update, context, api_url=DEFAULT_API_URL)
+        await analyze_document(self.update, context, api_url=TEST_API_URL)
         self.message.reply_text.assert_awaited_once_with(TOO_LARGE, do_quote=True)
         self.assertFalse(context.user_data[AWAITING_FILE_KEY])
 
@@ -537,7 +637,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             await analyze_document(
                 self.update,
                 Mock(user_data={AWAITING_FILE_KEY: True}),
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
         self.assertIn(
             "Не удалось скачать файл", self.message.reply_text.call_args.args[0]
@@ -558,7 +658,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             await analyze_document(
                 self.update,
                 context,
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
             self.assertEqual(
                 self.message.reply_text.await_args_list[0].args[0],
@@ -576,14 +676,14 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(markup.inline_keyboard[0][0].callback_data, "examples")
             self.assertEqual(context.user_data[LAST_REPORT_KEY], report)
             self.assertEqual(
-                http.call_args.args[1:], (DEFAULT_API_URL, "lab.py", b"pass\n")
+                http.call_args.args[1:], (TEST_API_URL, "lab.py", b"pass\n")
             )
 
             http.return_value = ("резюме", "# Полный отчёт", report)
             await analyze_document(
                 self.update,
                 Mock(user_data={AWAITING_FILE_KEY: True}),
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
             attachment = self.message.reply_document.call_args.kwargs
             self.assertEqual(attachment["filename"], "report.md")
@@ -605,7 +705,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             await analyze_document(
                 self.update,
                 Mock(user_data={AWAITING_FILE_KEY: True}),
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
         self.message.reply_text.assert_awaited_with(
             "короткий отчёт",
@@ -624,7 +724,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             await analyze_document(
                 self.update,
                 Mock(user_data={AWAITING_FILE_KEY: True}),
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
         self.status_message.delete.assert_awaited_once()
         self.message.reply_text.assert_awaited_with(
@@ -643,7 +743,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             await analyze_document(
                 self.update,
                 Mock(user_data={AWAITING_FILE_KEY: True}),
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
         self.status_message.delete.assert_awaited_once()
 
@@ -655,7 +755,7 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
             await analyze_document(
                 self.update,
                 Mock(user_data={AWAITING_FILE_KEY: True}),
-                api_url=DEFAULT_API_URL,
+                api_url=TEST_API_URL,
             )
         self.message.reply_text.assert_awaited_with(API_UNAVAILABLE, do_quote=True)
         self.status_message.delete.assert_awaited_once()

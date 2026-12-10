@@ -1,66 +1,54 @@
 openapi: 3.1.0
 info:
-  title: Code Review Assistant
-  version: 0.1.0
-  description: Статический анализ одного исходного файла Python 3.12.
-servers:
-  - url: http://127.0.0.1:8000
-paths:
-  /api/v1/reports:
-    post:
-      operationId: analyzeSubmission
-      summary: Проанализировать файл Python и получить отчёт
-      requestBody:
-        required: true
-        content:
-          multipart/form-data:
-            schema:
-              type: object
-              required: [file]
-              properties:
-                file:
-                  type: string
-                  format: binary
-                  description: Один файл .py размером до 100 КиБ включительно.
-      responses:
-        '200':
-          description: Готовый отчёт, в том числе при синтаксической ошибке в файле.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Report'
-        '400':
-          description: Отсутствует файл, передано несколько файлов, расширение неподдерживаемое или исходный текст недоступен.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '413':
-          description: Файл или запрос превышает лимит.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '415':
-          description: Требуется multipart/form-data.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '500':
-          description: Внутренняя ошибка анализа.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '503':
-          description: Истекло время анализа. Запрос можно повторить.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
+  title: Code Review Assistant Bot
+  version: 0.3.0
+  description: Формат обмена, который ожидает Telegram-бот. Адрес анализа задаётся при запуске.
+paths: {}
 components:
+  pathItems:
+    AnalysisEndpoint:
+      post:
+        operationId: analyzeSubmission
+        summary: Получить готовый отчёт по Python-файлу
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisRequest'
+        responses:
+          '200':
+            description: Готовый отчёт, в том числе при синтаксической ошибке в файле.
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Report'
+          '400':
+            description: Сервис отклонил запрос.
+          '408':
+            description: Истекло время ожидания.
+          '413':
+            description: Запрос или файл превышает лимит сервиса.
+          '422':
+            description: Сервис отклонил содержимое файла.
+          '504':
+            description: Истекло время ожидания анализа.
+          default:
+            description: Бот сообщает о недоступности сервиса.
   schemas:
+    AnalysisRequest:
+      type: object
+      required: [filename, language, source]
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          description: Имя Python-файла.
+        language:
+          const: python
+        source:
+          type: string
+          description: Текст файла после декодирования и нормализации переводов строк.
     Report:
       type: object
       required: [filename, syntax, metrics, findings, manual_review]
@@ -100,7 +88,9 @@ components:
               type: array
               description: Подробности каждого основания находятся в findings.
               items:
-                enum: [syntax_error, style_violations]
+                type: string
+        ai_analysis:
+          $ref: '#/components/schemas/AiAnalysis'
     FunctionMetrics:
       type: object
       required: [name, line, complexity, length, nesting]
@@ -125,7 +115,7 @@ components:
       properties:
         code:
           type: string
-          description: Идентификатор правила Ruff или SYNTAX.
+          description: Идентификатор замечания.
         description:
           type: string
         line:
@@ -139,15 +129,26 @@ components:
         detail:
           type: [string, 'null']
           description: Сообщение парсера при синтаксической ошибке.
-    Error:
+    AiAnalysis:
       type: object
-      required: [error]
+      required: [status, ai_probability, estimated_ai_ratio]
       properties:
-        error:
-          type: object
-          required: [code, message]
-          properties:
-            code:
-              type: string
-            message:
-              type: string
+        status:
+          enum: [available, model_unavailable, insufficient_code, syntax_error, unsupported_language]
+        ai_probability:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 1
+          description: Вероятность наличия AI-строк. Значение null при недоступности анализа.
+        conditional_ai_ratio:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 1
+          description: Ожидаемая доля AI-строк при условии их наличия. Значение null при недоступности анализа.
+        estimated_ai_ratio:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 1
+          description: Безусловная оценка доли AI-строк, равная произведению двух предыдущих значений. Значение null при недоступности анализа.
+        model_version:
+          type: [string, 'null']
